@@ -73,6 +73,11 @@ class Provider:
     scopes: tuple[str, ...]
     client_id_env: str
     client_secret_env: str | None = None  # some providers (Etsy's public PKCE clients) have no client secret
+    # Per-provider quirks. Every default keeps Etsy, Google Ads and Meta exactly as they were.
+    basic_auth: bool = False      # client_id:client_secret as HTTP Basic instead of form fields (Reddit)
+    user_agent: str | None = None  # a descriptive User-Agent some providers insist on (Reddit rejects generic ones)
+    pkce: bool = True             # PKCE parameters in the consent link and the code exchange
+    authorize_extra: tuple[tuple[str, str], ...] = ()  # extra consent-link parameters (Reddit: duration=permanent)
 
 
 # Add a provider here only: `access_token`/`authorize_url`/`exchange_code`/`status` all drive off this table.
@@ -92,6 +97,21 @@ PROVIDERS: dict[str, Provider] = {
         scopes=("https://www.googleapis.com/auth/adwords",),
         client_id_env="GOOGLE_ADS_CLIENT_ID",
         client_secret_env="GOOGLE_ADS_CLIENT_SECRET",
+    ),
+    # Reddit Ads API. Endpoints, Basic auth, User-Agent and duration=permanent follow Reddit's general OAuth2 rules as
+    # documented for its API; they could not be re-checked against the current Ads docs when this was written, so
+    # `check_client` below is the first thing to run once the app's id/secret are in .env.
+    "reddit_ads": Provider(
+        name="reddit_ads",
+        authorize_url="https://www.reddit.com/api/v1/authorize",
+        token_url="https://www.reddit.com/api/v1/access_token",
+        scopes=("adsread",),  # read-only first; add adsedit only when agents may create or launch campaigns
+        client_id_env="REDDIT_ADS_CLIENT_ID",
+        client_secret_env="REDDIT_ADS_CLIENT_SECRET",
+        basic_auth=True,
+        user_agent="aecom:ads-reporting:1.0",
+        pkce=False,
+        authorize_extra=(("duration", "permanent"),),  # without it Reddit issues no refresh token
     ),
     "meta": Provider(
         name="meta",
@@ -212,13 +232,31 @@ def _scrub(text: str, *secret_values: str | None) -> str:
     return mask(text)
 
 
-def _token_request(p: Provider, data: dict[str, str], *secret_values: str | None) -> dict[str, Any]:
+def _client_auth(p: Provider, data: dict[str, str], client_id: str,
+                 client_secret: str | None) -> tuple[dict[str, str], dict[str, str], tuple[str, ...]]:
+    """`(form data, headers, extra values to scrub)` with the client credentials placed the way `p` wants them:
+    in the form body by default, or as an HTTP Basic header (then NOT in the body) for `basic_auth` providers."""
+    headers = {"Accept": "application/json"}
+    if p.user_agent:
+        headers["User-Agent"] = p.user_agent
+    if p.basic_auth:
+        token = base64.b64encode(f"{client_id}:{client_secret or ''}".encode()).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+        return dict(data), headers, (token,)
+    out = {**data, "client_id": client_id}
+    if client_secret:
+        out["client_secret"] = client_secret
+    return out, headers, ()
+
+
+def _token_request(p: Provider, data: dict[str, str], *secret_values: str | None,
+                   headers: dict[str, str] | None = None) -> dict[str, Any]:
     """POST `data` (form-encoded) to `p.token_url` through `net_guard`'s SSRF-guarded, IP-pinned POST. Raises
     `OAuthError` (already masked) on any non-2xx response or network failure, and records a masked ops error -
     the token/code/verifier/secret values in `secret_values` never reach either."""
     try:
         target = resolve_public(p.token_url)
-        response = pinned_post(target, data=data, headers={"Accept": "application/json"})
+        response = pinned_post(target, data=data, headers={"Accept": "application/json", **(headers or {})})
         response.raise_for_status()
         body = response.json()
     except Exception as exc:  # noqa: BLE001 - a provider outage/rejection is routine; it must never leak a token
@@ -240,11 +278,10 @@ def _refresh(p: Provider, record: dict[str, Any]) -> str:
     refresh_token = record.get("refresh_token")
     if not refresh_token:
         raise OAuthError(f"{p.name} is not connected")
-    data = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id}
-    if client_secret:
-        data["client_secret"] = client_secret
+    data, headers, extra = _client_auth(p, {"grant_type": "refresh_token", "refresh_token": refresh_token},
+                                        client_id, client_secret)
     try:
-        body = _token_request(p, data, refresh_token, client_secret)
+        body = _token_request(p, data, refresh_token, client_secret, *extra, headers=headers)
         access_token = body.get("access_token")
         if not access_token:
             raise OAuthError(f"{p.name}: token response had no access_token")
@@ -316,6 +353,48 @@ def status() -> dict[str, dict[str, Any]]:
            for name in PROVIDERS}
 
 
+# --------------------------------------------------------------------------- does the client id/secret work?
+
+CHECK_CODE = "aecom-credential-check-not-a-real-code"
+
+
+def check_client(provider: str, redirect_uri: str = "http://localhost:8080/callback") -> dict[str, Any]:
+    """Do the app's client id and secret work? Asks the token endpoint to exchange a deliberately INVALID code. The
+    provider authenticates the client BEFORE it looks at the code, so the answer tells the two cases apart without
+    any consent click: `invalid_grant` means "client accepted, code refused" (``ok`` True); HTTP 401/403 or
+    `invalid_client` means the id/secret are wrong (``ok`` False); anything else is ``ok`` None (inconclusive).
+    No token is issued or stored. Returns ``{provider, ok, detail}``; the detail is masked and never holds a secret."""
+    p = _require_provider(provider)
+    client_id = secret_store.get(p.client_id_env)
+    if not client_id:
+        return {"provider": p.name, "ok": False, "detail": f"{p.client_id_env} is not set"}
+    client_secret = secret_store.get(p.client_secret_env) if p.client_secret_env else None
+    if p.client_secret_env and not client_secret:
+        return {"provider": p.name, "ok": False, "detail": f"{p.client_secret_env} is not set"}
+    data = {"grant_type": "authorization_code", "code": CHECK_CODE, "redirect_uri": redirect_uri}
+    if p.pkce:
+        data["code_verifier"] = "x" * MIN_VERIFIER_LENGTH
+    data, headers, extra = _client_auth(p, data, client_id, client_secret)
+    try:
+        response = pinned_post(resolve_public(p.token_url), data=data, headers=headers)
+    except Exception as exc:  # noqa: BLE001 - routine network trouble; never leak what was being sent
+        return {"provider": p.name, "ok": None,
+                "detail": _scrub(f"could not reach the token endpoint ({type(exc).__name__})", client_secret, *extra)}
+    try:
+        body = response.json() if response.content else {}
+    except ValueError:
+        body = {}
+    error = str(body.get("error") or "") if isinstance(body, dict) else ""
+    if response.status_code in (401, 403) or error in ("invalid_client", "unauthorized_client"):
+        return {"provider": p.name, "ok": False,
+                "detail": "the provider rejected the client id/secret: check both, and that the secret was copied completely"}
+    if error == "invalid_grant":
+        return {"provider": p.name, "ok": True,
+                "detail": "client id and secret accepted (the test code was refused, as intended). Nothing was stored."}
+    return {"provider": p.name, "ok": None,
+            "detail": _scrub(f"inconclusive: HTTP {response.status_code}, error={error or 'none'}", client_secret, *extra)}
+
+
 # --------------------------------------------------------------------------- PKCE consent flow (RFC 7636)
 
 def new_pkce_pair() -> tuple[str, str]:
@@ -335,10 +414,13 @@ def authorize_url(provider: str, state: str, redirect_uri: str) -> tuple[str, st
     client_id = secret_store.get(p.client_id_env)
     if not client_id:
         raise OAuthError(f"{p.client_id_env} is not set")
-    verifier, challenge = new_pkce_pair()
     params = {"response_type": "code", "client_id": client_id, "redirect_uri": redirect_uri,
-             "scope": " ".join(p.scopes), "state": state, "code_challenge": challenge,
-             "code_challenge_method": "S256"}
+             "scope": " ".join(p.scopes), "state": state}
+    verifier = ""
+    if p.pkce:
+        verifier, challenge = new_pkce_pair()
+        params.update(code_challenge=challenge, code_challenge_method="S256")
+    params.update(dict(p.authorize_extra))
     return f"{p.authorize_url}?{urlencode(params)}", verifier
 
 
@@ -347,17 +429,17 @@ def exchange_code(provider: str, code: str, verifier: str, redirect_uri: str, by
     store them - the counterpart `authorize_url` sets up. Not wired to a route yet (no public redirect handler
     exists), but usable and tested offline so one can be added later without touching this module."""
     p = _require_provider(provider)
-    if len(verifier) < MIN_VERIFIER_LENGTH:
+    if p.pkce and len(verifier) < MIN_VERIFIER_LENGTH:
         raise OAuthError("code_verifier is too short to be a valid PKCE verifier")
     client_id = secret_store.get(p.client_id_env)
     if not client_id:
         raise OAuthError(f"{p.client_id_env} is not set")
     client_secret = secret_store.get(p.client_secret_env) if p.client_secret_env else None
-    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri, "client_id": client_id,
-           "code_verifier": verifier}
-    if client_secret:
-        data["client_secret"] = client_secret
-    body = _token_request(p, data, code, verifier, client_secret)
+    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri}
+    if p.pkce:
+        data["code_verifier"] = verifier
+    data, headers, extra = _client_auth(p, data, client_id, client_secret)
+    body = _token_request(p, data, code, verifier or None, client_secret, *extra, headers=headers)
     refresh_token = body.get("refresh_token")
     if not refresh_token:
         raise OAuthError(f"{p.name}: token response had no refresh_token")

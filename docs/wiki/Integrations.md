@@ -177,3 +177,25 @@ So tokens live in their own file, `data/oauth_tokens.json` (path overridable by 
 
 ## Observability
 Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY` and `LANGSMITH_PROJECT` in `.env` to trace every model and tool call. Business-level observability (runs, cost, decisions, audit) is in the Agents dashboard.
+
+
+## Reddit Ads (read-only first)
+Reddit Ads uses OAuth2 with a one-time human consent. The token store (`aecom.oauth_tokens`) has a `reddit_ads` provider
+that asks for the **`adsread`** scope only; add `adsedit` later, and only when agents may create or launch campaigns.
+Do not request `adsconversions` (it sends customer purchase data to Reddit) or `adsdatadeletion`.
+
+1. **A human** creates the Reddit Ads account and, in the Developer Portal, an app named `aecom` with the redirect URL
+   `http://localhost:8080/callback`. No public address is needed: the redirect is only for you to copy a code from.
+   (Do not use a third-party callback such as Postman's: it would hand your authorization code to that site.)
+2. Put the app's id and secret into `.env` (or the dashboard's Settings page): `REDDIT_ADS_CLIENT_ID`,
+   `REDDIT_ADS_CLIENT_SECRET`. Never paste them into chat; a secret that was shown anywhere else should be regenerated.
+3. **Test the id and secret without any consent click:** `uv run aecom oauth check reddit_ads`. It asks the token
+   endpoint to exchange a deliberately invalid code: "accepted" means the id/secret work, "rejected" means they are wrong
+   or incomplete, "inconclusive" means the answer was unexpected (the endpoint details come from Reddit's general OAuth
+   rules and may need adjusting to the current Ads docs).
+4. **Connect** (on a machine with a browser, then run it where the token must live): `uv run aecom oauth connect reddit_ads --by YOURNAME`.
+   Open the printed link, click Allow, copy the whole address your browser lands on (the page itself will not load) and
+   paste it when asked (hidden input). The refresh token is stored in `data/oauth_tokens.json`, which backups exclude.
+5. **Roles:** the token acts as the Reddit user who clicked Allow, so that user's role in the Ads business decides what
+   the API can do. Use the lowest role that can read campaigns and reports for the read-only stage, and raise it only
+   together with the `adsedit` scope.

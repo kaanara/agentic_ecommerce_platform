@@ -22,6 +22,7 @@
     aecom registry list [--agent ID]       tool allowlists per agent
     aecom registry revoke AGENT TOOL --by NAME [--note TEXT]   remove a tool grant (human-only; init re-adds TOOLS.md tools)
     aecom agents [list] | enable|disable ID   per-agent switch (reflexes such as delivery are unaffected)
+    aecom oauth status|check P|connect P --by NAME|disconnect P --by NAME   ad-platform OAuth (reddit_ads, google_ads, meta, etsy)
     aecom store sync                       sync the store platform's products/variants into the local catalog
     aecom backup [create] [--label NAME] [--dest DIR]   online backup; prints the backup directory as the last line
     aecom backup list | verify [PATH] | restore PATH --yes   verify = restore drill in a temp dir, never the live DB
@@ -180,6 +181,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("action", nargs="?", default="run", choices=["run"])
     s = sub.add_parser("store")
     s.add_argument("action", choices=["sync"])
+    s = sub.add_parser("oauth")
+    s.add_argument("action", choices=["status", "check", "connect", "disconnect"])
+    s.add_argument("provider", nargs="?", help="e.g. reddit_ads (see `aecom oauth status`)")
+    s.add_argument("--redirect-uri", default="http://localhost:8080/callback",
+                   help="must equal, character for character, the redirect URL registered with the provider")
+    s.add_argument("--by", default=None, help="your name (required for connect and disconnect)")
     s = sub.add_parser("backup")
     s.add_argument("action", nargs="?", default="create", choices=["create", "list", "verify", "restore"])
     s.add_argument("path", nargs="?", help="verify/restore: backup directory (verify defaults to the newest)")
@@ -468,6 +475,8 @@ def main(argv: list[str] | None = None) -> None:
                 _print(provisioning.snooze(a.vendor, a.days, by=a.by or "cli-user"))
         except ValueError as e:
             sys.exit(str(e))
+    elif a.cmd == "oauth":
+        _oauth(a)
     elif a.cmd == "store":
         from aecom.store.adapter import get_store
 
@@ -632,6 +641,49 @@ def main(argv: list[str] | None = None) -> None:
             _print_drain(drain())
         else:
             _print(mail.create_api_key(a.name or "aecom-poc"))
+
+
+def _oauth(a: argparse.Namespace) -> None:
+    """aecom oauth status | check P | connect P --by NAME | disconnect P --by NAME (ad-platform OAuth, human-only)."""
+    import getpass
+    import secrets as pysecrets
+    from urllib.parse import parse_qs, urlparse
+
+    from aecom import oauth_tokens
+
+    if a.action == "status":
+        return _print(oauth_tokens.status())
+    if not a.provider or a.provider not in oauth_tokens.PROVIDERS:
+        sys.exit(f"name a provider: {', '.join(oauth_tokens.PROVIDERS)}")
+    try:
+        if a.action == "check":
+            result = oauth_tokens.check_client(a.provider, a.redirect_uri)
+            _print(result)
+            sys.exit(0 if result["ok"] else 1)
+        if not a.by:
+            sys.exit(f"--by NAME is required for `oauth {a.action}`")
+        if a.action == "disconnect":
+            oauth_tokens.disconnect(a.provider, a.by)
+            return print(f"{a.provider}: disconnected")
+        if not sys.stdin.isatty():
+            sys.exit("`oauth connect` needs an interactive terminal (it asks for the redirected address with hidden input)")
+        state = pysecrets.token_urlsafe(16)
+        url, verifier = oauth_tokens.authorize_url(a.provider, state, a.redirect_uri)
+        print(f"1. Open this address in your browser and click Allow:\n\n   {url}\n")
+        print(f"2. Your browser is then sent to {a.redirect_uri}?code=... . That page will not load - that is fine.")
+        print("3. Copy the WHOLE address from the browser's address bar and paste it here (input is hidden).")
+        returned = urlparse(getpass.getpass("   address: ").strip())
+        query = parse_qs(returned.query)
+        if query.get("error"):
+            sys.exit(f"the provider reported an error: {query['error'][0]}")
+        if query.get("state", [""])[0] != state:
+            sys.exit("the state in that address does not match this session: start `oauth connect` again")
+        if not query.get("code"):
+            sys.exit("no `code` found in that address")
+        oauth_tokens.exchange_code(a.provider, query["code"][0], verifier, a.redirect_uri, by=a.by)
+        print(f"{a.provider}: connected. Check it with `aecom oauth status`.")
+    except oauth_tokens.OAuthError as exc:
+        sys.exit(str(exc))
 
 
 def _chaos(name: str, seed: int, use_configured_db: bool) -> None:
